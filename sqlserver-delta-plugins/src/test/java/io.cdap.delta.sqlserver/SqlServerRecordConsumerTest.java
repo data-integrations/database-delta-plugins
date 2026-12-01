@@ -17,30 +17,144 @@
 package io.cdap.delta.sqlserver;
 
 import com.microsoft.sqlserver.jdbc.SQLServerDriver;
+import io.cdap.delta.api.DDLEvent;
+import io.cdap.delta.api.DDLOperation;
+import io.cdap.delta.api.DMLEvent;
+import io.cdap.delta.api.DMLOperation;
 import io.cdap.delta.api.DeltaFailureRuntimeException;
 import io.cdap.delta.api.DeltaSourceContext;
 import io.cdap.delta.api.Offset;
+import io.cdap.delta.api.SourceTable;
 import io.cdap.delta.plugin.mock.MockContext;
 import io.cdap.delta.plugin.mock.MockEventEmitter;
 import org.apache.kafka.connect.data.ConnectSchema;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
+import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 @RunWith(MockitoJUnitRunner.class)
 public class SqlServerRecordConsumerTest {
   private static final String DATABASE = "AdventureWorks2014";
-  private static final String TOPICNAME = "dummy.dbo.testreplication.npe";
+  // Debezium 2.x multi-partition topic name: [topic.prefix].[database].[schema].[table]
+  private static final String TOPICNAME = "dummy.AdventureWorks2014.dbo.npe";
+
+  private static final Schema KEY_SCHEMA = SchemaBuilder.struct()
+    .field("id", Schema.INT32_SCHEMA)
+    .build();
+  private static final Schema ROW_SCHEMA = SchemaBuilder.struct().optional()
+    .field("id", Schema.INT32_SCHEMA)
+    .field("name", Schema.OPTIONAL_STRING_SCHEMA)
+    .build();
+  private static final Schema SOURCE_SCHEMA = SchemaBuilder.struct()
+    .field("db", Schema.STRING_SCHEMA)
+    .field("schema", Schema.STRING_SCHEMA)
+    .field("table", Schema.STRING_SCHEMA)
+    .build();
+  private static final Schema VALUE_SCHEMA = SchemaBuilder.struct()
+    .field("before", ROW_SCHEMA)
+    .field("after", ROW_SCHEMA)
+    .field("source", SOURCE_SCHEMA)
+    .field("op", Schema.STRING_SCHEMA)
+    .field("ts_ms", Schema.OPTIONAL_INT64_SCHEMA)
+    .build();
+  private static final Schema VALUE_SCHEMA_WITHOUT_SOURCE = SchemaBuilder.struct()
+    .field("before", ROW_SCHEMA)
+    .field("after", ROW_SCHEMA)
+    .field("op", Schema.STRING_SCHEMA)
+    .field("ts_ms", Schema.OPTIONAL_INT64_SCHEMA)
+    .build();
+
+  @Test
+  public void testInsertIsEmitted() {
+    MockEventEmitter emitter = new MockEventEmitter(3);
+    SqlServerRecordConsumer consumer = createConsumer(emitter, "sales", "dbo", "orders");
+
+    consumer.accept(createInsert("dummy.sales.dbo.orders", "sales", "dbo", "orders"));
+
+    assertTableReplicated(emitter, "sales", "dbo", "orders");
+  }
+
+  @Test
+  public void testDatabaseNameWithDots() {
+    MockEventEmitter emitter = new MockEventEmitter(3);
+    SqlServerRecordConsumer consumer = createConsumer(emitter, "sales.prod", "dbo", "orders");
+
+    // Debezium keeps '.' in the database part of the topic name, so the topic has extra parts.
+    consumer.accept(createInsert("dummy.sales.prod.dbo.orders", "sales.prod", "dbo", "orders"));
+
+    assertTableReplicated(emitter, "sales.prod", "dbo", "orders");
+  }
+
+  @Test
+  public void testDatabaseNameWithMultipleDots() {
+    MockEventEmitter emitter = new MockEventEmitter(3);
+    SqlServerRecordConsumer consumer = createConsumer(emitter, "a.b.c", "sales", "orders");
+
+    consumer.accept(createInsert("dummy.a.b.c.sales.orders", "a.b.c", "sales", "orders"));
+
+    assertTableReplicated(emitter, "a.b.c", "sales", "orders");
+  }
+
+  @Test
+  public void testTableNameIsSanitizedInTopic() {
+    MockEventEmitter emitter = new MockEventEmitter(3);
+    SqlServerRecordConsumer consumer = createConsumer(emitter, "sales", "dbo", "Order Details");
+
+    // Debezium replaces characters such as ' ' with '_' in topic names, but the source struct has the raw name.
+    consumer.accept(createInsert("dummy.sales.dbo.Order_Details", "sales", "dbo", "Order Details"));
+
+    assertTableReplicated(emitter, "sales", "dbo", "Order Details");
+  }
+
+  @Test
+  public void testFallBackToTopicWithoutSourceInfo() {
+    MockEventEmitter emitter = new MockEventEmitter(3);
+    SqlServerRecordConsumer consumer = createConsumer(emitter, "sales.prod", "dbo", "orders");
+
+    Struct value = new Struct(VALUE_SCHEMA_WITHOUT_SOURCE)
+      .put("after", createRow(1, "alice"))
+      .put("op", "c");
+    consumer.accept(createRecord("dummy.sales.prod.dbo.orders", value));
+
+    assertTableReplicated(emitter, "sales.prod", "dbo", "orders");
+  }
+
+  @Test
+  public void testTableNotReplicatedIsSkipped() {
+    MockEventEmitter emitter = new MockEventEmitter(0);
+    SqlServerRecordConsumer consumer = createConsumer(emitter, "sales", "dbo", "orders");
+
+    consumer.accept(createInsert("dummy.sales.dbo.customers", "sales", "dbo", "customers"));
+
+    Assert.assertTrue(emitter.getDdlEvents().isEmpty());
+    Assert.assertTrue(emitter.getDmlEvents().isEmpty());
+  }
+
+  @Test
+  public void testGetSchemaAndTableFromTopic() {
+    Assert.assertArrayEquals(new String[] {"dbo", "orders"},
+                             SqlServerRecordConsumer.getSchemaAndTableFromTopic("dummy.sales.dbo.orders"));
+    Assert.assertArrayEquals(new String[] {"dbo", "orders"},
+                             SqlServerRecordConsumer.getSchemaAndTableFromTopic("dummy.sales.prod.dbo.orders"));
+    Assert.assertNull(SqlServerRecordConsumer.getSchemaAndTableFromTopic("dummy.orders"));
+    Assert.assertNull(SqlServerRecordConsumer.getSchemaAndTableFromTopic(null));
+  }
 
   @Test(expected = DeltaFailureRuntimeException.class)
   public void testTableWithoutPrimaryKey() {
@@ -64,4 +178,59 @@ public class SqlServerRecordConsumerTest {
     sqlServerRecordConsumer.accept(sourceRecordMock);
   }
 
+  private static SqlServerRecordConsumer createConsumer(MockEventEmitter emitter, String database, String schema,
+                                                        String table) {
+    Map<String, SourceTable> sourceTableMap = new HashMap<>();
+    sourceTableMap.put(schema + "." + table, new SourceTable(database, table, schema, Collections.emptySet(),
+                                                             Collections.emptySet(), Collections.emptySet()));
+    return new SqlServerRecordConsumer(new MockContext(SQLServerDriver.class), emitter, database, new HashSet<>(),
+                                       sourceTableMap, new Offset(), false);
+  }
+
+  private static SourceRecord createInsert(String topic, String database, String schema, String table) {
+    Struct source = new Struct(SOURCE_SCHEMA)
+      .put("db", database)
+      .put("schema", schema)
+      .put("table", table);
+    Struct value = new Struct(VALUE_SCHEMA)
+      .put("after", createRow(1, "alice"))
+      .put("source", source)
+      .put("op", "c")
+      .put("ts_ms", 1000L);
+    return createRecord(topic, value);
+  }
+
+  private static Struct createRow(int id, @Nullable String name) {
+    return new Struct(ROW_SCHEMA).put("id", id).put("name", name);
+  }
+
+  private static SourceRecord createRecord(String topic, Struct value) {
+    Map<String, Object> sourceOffset = new HashMap<>();
+    sourceOffset.put("snapshot", true);
+    Struct key = new Struct(KEY_SCHEMA).put("id", 1);
+    return new SourceRecord(Collections.emptyMap(), sourceOffset, topic, null, KEY_SCHEMA, key,
+                            value.schema(), value);
+  }
+
+  private static void assertTableReplicated(MockEventEmitter emitter, String database, String schema, String table) {
+    List<DDLOperation.Type> ddlOperations = emitter.getDdlEvents().stream()
+      .map(event -> event.getOperation().getType())
+      .collect(Collectors.toList());
+    Assert.assertEquals(Arrays.asList(DDLOperation.Type.CREATE_DATABASE, DDLOperation.Type.CREATE_TABLE),
+                        ddlOperations);
+    DDLEvent createTable = emitter.getDdlEvents().get(1);
+    Assert.assertEquals(database, createTable.getOperation().getDatabaseName());
+    Assert.assertEquals(schema, createTable.getOperation().getSchemaName());
+    Assert.assertEquals(table, createTable.getOperation().getTableName());
+    Assert.assertEquals(Collections.singletonList("id"), createTable.getPrimaryKey());
+
+    Assert.assertEquals(1, emitter.getDmlEvents().size());
+    DMLEvent insert = emitter.getDmlEvents().get(0);
+    Assert.assertEquals(DMLOperation.Type.INSERT, insert.getOperation().getType());
+    Assert.assertEquals(database, insert.getOperation().getDatabaseName());
+    Assert.assertEquals(schema, insert.getOperation().getSchemaName());
+    Assert.assertEquals(table, insert.getOperation().getTableName());
+    Assert.assertEquals(Integer.valueOf(1), insert.getRow().get("id"));
+    Assert.assertEquals("alice", insert.getRow().get("name"));
+  }
 }
