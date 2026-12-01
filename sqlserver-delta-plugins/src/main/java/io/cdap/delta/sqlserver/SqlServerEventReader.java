@@ -24,6 +24,7 @@ import io.cdap.delta.api.Offset;
 import io.cdap.delta.api.SourceTable;
 import io.cdap.delta.api.StopContext;
 import io.cdap.delta.plugin.common.DBSchemaHistory;
+import io.cdap.delta.plugin.common.DebeziumLegacyConfigs;
 import io.cdap.delta.plugin.common.NotifyingCompletionCallback;
 import io.cdap.delta.plugin.common.RuntimeArguments;
 import io.debezium.config.Configuration;
@@ -38,6 +39,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.sql.Driver;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -52,6 +54,10 @@ import java.util.stream.Collectors;
 public class SqlServerEventReader implements EventReader {
   private static final Logger LOG = LoggerFactory.getLogger(SqlServerEventReader.class);
   private static final String SOURCE_CONNECTOR_PREFIX = "source.connector.";
+  // With Debezium 1.x this reader set 'table.whitelist', so a user supplied 'table.whitelist' replaced the
+  // replicated table list. Keep that behavior with the Debezium 2.x key.
+  private static final Map<String, String> LEGACY_KEYS = Collections.singletonMap("table.whitelist",
+                                                                                   "table.include.list");
   private final SqlServerConfig config;
   private final EventEmitter emitter;
   private final DeltaSourceContext context;
@@ -107,45 +113,7 @@ public class SqlServerEventReader implements EventReader {
     Map<String, String> state = offset.get(); // this will never be null
     // offset config
     String isSnapshotCompleted = state.getOrDefault(SqlServerConstantOffsetBackingStore.SNAPSHOT_COMPLETED, "");
-    String replicationConnectorName = "delta" + context.getInstanceId();
-    Configuration.Builder configBuilder = Configuration.create()
-      .with("connector.class", SqlServerConnector.class.getName())
-      .with("offset.storage", SqlServerConstantOffsetBackingStore.class.getName())
-      .with("offset.flush.interval.ms", 1000)
-      /* bind offset configs with debeizumConf */
-      .with("change_lsn", state.getOrDefault(SourceInfo.CHANGE_LSN_KEY, ""))
-      .with("commit_lsn", state.getOrDefault(SourceInfo.COMMIT_LSN_KEY, ""))
-      .with("snapshot", state.getOrDefault(SourceInfo.SNAPSHOT_KEY, ""))
-      .with("snapshot_completed", isSnapshotCompleted)
-      /* begin connector properties */
-      .with("name", replicationConnectorName)
-      .with("database.hostname", config.getHost())
-      .with("database.port", config.getPort())
-      .with("database.user", config.getUser())
-      .with("database.password", config.getPassword())
-      .with("schema.history.internal", DBSchemaHistory.class.getName())
-      .with("database.names", databaseName)
-      .with("table.include.list", String.join(",", sourceTableMap.keySet()))
-      .with("topic.prefix", "dummy") // this is the kafka topic prefix for hosted debezium - it doesn't matter
-      .with("database.serverTimezone", config.getServerTimezone())
-      .with("snapshot.mode", config.getReplicateExistingData() ? "initial" : "schema_only")
-      .with(SqlServerConstantOffsetBackingStore.REPLICATION_CONNECTOR_NAME, replicationConnectorName);
-
-    LOG.info("Overriding sql server connector configs with arguments {}", debeziumConnectorConfigs);
-    for (Map.Entry<String, String> entry: debeziumConnectorConfigs.entrySet()) {
-      configBuilder = configBuilder.with(entry.getKey(), entry.getValue());
-      // Debezium 2.x renamed these options; keep honoring the old names.
-      if (entry.getKey().equals("table.whitelist")) {
-        configBuilder = configBuilder.with("table.include.list", entry.getValue());
-      } else if (entry.getKey().equals("column.whitelist")) {
-        configBuilder = configBuilder.with("column.include.list", entry.getValue());
-      } else if (entry.getKey().startsWith("database.history.")) {
-        configBuilder = configBuilder.with(
-          "schema.history.internal." + entry.getKey().substring("database.history.".length()), entry.getValue());
-      }
-    }
-
-    Configuration debeziumConf = configBuilder.build();
+    Configuration debeziumConf = createDebeziumConfig(state, sourceTableMap.keySet());
 
     DBSchemaHistory.deltaRuntimeContext = context;
 
@@ -183,6 +151,45 @@ public class SqlServerEventReader implements EventReader {
     } finally {
       Thread.currentThread().setContextClassLoader(oldCL);
     }
+  }
+
+  /**
+   * Creates the Debezium connector configuration. Connector configs supplied through runtime arguments override the
+   * defaults, and Debezium 1.x config keys in them are translated to their Debezium 2.x names.
+   */
+  @VisibleForTesting
+  Configuration createDebeziumConfig(Map<String, String> state, Set<String> tableIds) {
+    String replicationConnectorName = "delta" + context.getInstanceId();
+    Configuration.Builder configBuilder = Configuration.create()
+      .with("connector.class", SqlServerConnector.class.getName())
+      .with("offset.storage", SqlServerConstantOffsetBackingStore.class.getName())
+      .with("offset.flush.interval.ms", 1000)
+      /* bind offset configs with debeizumConf */
+      .with("change_lsn", state.getOrDefault(SourceInfo.CHANGE_LSN_KEY, ""))
+      .with("commit_lsn", state.getOrDefault(SourceInfo.COMMIT_LSN_KEY, ""))
+      .with("snapshot", state.getOrDefault(SourceInfo.SNAPSHOT_KEY, ""))
+      .with("snapshot_completed", state.getOrDefault(SqlServerConstantOffsetBackingStore.SNAPSHOT_COMPLETED, ""))
+      /* begin connector properties */
+      .with("name", replicationConnectorName)
+      .with("database.hostname", config.getHost())
+      .with("database.port", config.getPort())
+      .with("database.user", config.getUser())
+      .with("database.password", config.getPassword())
+      .with("schema.history.internal", DBSchemaHistory.class.getName())
+      .with("database.names", config.getDatabase())
+      .with("table.include.list", String.join(",", tableIds))
+      .with("topic.prefix", "dummy") // this is the kafka topic prefix for hosted debezium - it doesn't matter
+      .with("database.serverTimezone", config.getServerTimezone())
+      .with("snapshot.mode", config.getReplicateExistingData() ? "initial" : "schema_only")
+      .with(SqlServerConstantOffsetBackingStore.REPLICATION_CONNECTOR_NAME, replicationConnectorName);
+
+    LOG.info("Overriding sql server connector configs with arguments {}", debeziumConnectorConfigs);
+    Map<String, String> overrides = DebeziumLegacyConfigs.translate(debeziumConnectorConfigs, LEGACY_KEYS);
+    for (Map.Entry<String, String> entry: overrides.entrySet()) {
+      configBuilder = configBuilder.with(entry.getKey(), entry.getValue());
+    }
+
+    return configBuilder.build();
   }
 
   @Override
