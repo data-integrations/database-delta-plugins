@@ -16,6 +16,7 @@
 
 package io.cdap.delta.sqlserver;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.cdap.cdap.api.data.format.StructuredRecord;
 import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.delta.api.DDLEvent;
@@ -37,11 +38,13 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 /**
  * Sql server record consumer
@@ -59,7 +62,8 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
   private final boolean replicateExistingData;
   private final Offset latestOffset;
   private final SchemaMappingCache schemaMappingCache;
-
+  // tables that are not replicated and were already logged, to log only once per table
+  private final Set<String> unknownTables;
 
   SqlServerRecordConsumer(DeltaSourceContext context, EventEmitter emitter, String databaseName,
                           Set<String> ddlEventSent, Map<String, SourceTable> sourceTableMap,
@@ -72,6 +76,7 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
     this.latestOffset = latestOffset;
     this.replicateExistingData = replicateExistingData;
     this.schemaMappingCache = new SchemaMappingCache();
+    this.unknownTables = new HashSet<>();
   }
 
   @Override
@@ -110,20 +115,29 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
       return;
     }
 
-    String topicName = sourceRecord.topic();
-    // the topic name will always be like this: [topic.prefix].[database].[schema].[table]
-    if (topicName == null) {
-      return; // safety check to avoid NPE
+    // Read the raw schema and table names from the Debezium source struct. The topic name cannot be split
+    // reliably because the database name may contain '.' and the names in the topic are sanitized.
+    StructuredRecord source = val.get("source");
+    String schemaName = source == null ? null : source.get("schema");
+    String tableName = source == null ? null : source.get("table");
+    if (schemaName == null || tableName == null) {
+      String[] topicIds = getSchemaAndTableFromTopic(sourceRecord.topic());
+      if (topicIds == null) {
+        LOG.warn("Skipping record without schema and table information on topic '{}'", sourceRecord.topic());
+        return;
+      }
+      schemaName = topicIds[0];
+      tableName = topicIds[1];
     }
-    String[] splits = topicName.split("\\.");
-    String schemaName = splits[2];
-    String tableName = splits[3];
     String sourceTableId = schemaName + "." + tableName;
     // If the map is empty, we should read all DDL/DML events and columns of all tables
     boolean readAllTables = sourceTableMap.isEmpty();
     SourceTable sourceTable = sourceTableMap.get(sourceTableId);
     if (!readAllTables && sourceTable == null) {
-      // shouldn't happen
+      if (unknownTables.add(sourceTableId)) {
+        LOG.warn("Skipping events for table '{}' in database '{}' because it is not in the replicated tables {}",
+                 sourceTableId, databaseName, sourceTableMap.keySet());
+      }
       return;
     }
     if (sourceRecord.key() == null) {
@@ -224,5 +238,23 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
       // happens when the event reader is stopped. throwing this exception tells Debezium to stop right away
       throw new StopConnectorException("Interrupted while emitting an event.");
     }
+  }
+
+  /**
+   * Returns the schema and table names from a topic name of the form [topic.prefix].[database].[schema].[table],
+   * or null if the topic name does not have enough parts. The database name may contain '.', so the schema and
+   * table names are taken from the end of the topic name.
+   */
+  @Nullable
+  @VisibleForTesting
+  static String[] getSchemaAndTableFromTopic(@Nullable String topicName) {
+    if (topicName == null) {
+      return null;
+    }
+    String[] splits = topicName.split("\\.");
+    if (splits.length < 3) {
+      return null;
+    }
+    return new String[] {splits[splits.length - 2], splits[splits.length - 1]};
   }
 }
