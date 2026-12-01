@@ -24,6 +24,7 @@ import io.cdap.delta.api.Offset;
 import io.cdap.delta.api.SourceTable;
 import io.cdap.delta.api.StopContext;
 import io.cdap.delta.plugin.common.DBSchemaHistory;
+import io.cdap.delta.plugin.common.DebeziumLegacyConfigs;
 import io.cdap.delta.plugin.common.NotifyingCompletionCallback;
 import io.cdap.delta.plugin.common.RuntimeArguments;
 import io.debezium.DebeziumException;
@@ -103,53 +104,7 @@ public class MySqlEventReader implements EventReader {
       Collectors.toMap(t -> config.getDatabase() + "." + t.getTable(), t -> t));
     Map<String, String> state = offset.get(); // state map is always not null
     String isSnapshot = state.getOrDefault(MySqlConstantOffsetBackingStore.SNAPSHOT, "");
-    String replicationConnectorName = "delta" + context.getInstanceId();
-    Configuration.Builder configBuilder = Configuration.create()
-      .with("connector.class", MySqlConnector.class.getName())
-      .with("offset.storage", MySqlConstantOffsetBackingStore.class.getName())
-      .with("offset.flush.interval.ms", 1000)
-      /* bind offset configs with debeizumConf */
-      .with("file", state.getOrDefault(MySqlConstantOffsetBackingStore.FILE, ""))
-      .with("pos", state.getOrDefault(MySqlConstantOffsetBackingStore.POS, ""))
-      .with("snapshot", isSnapshot)
-      .with("row", state.getOrDefault(MySqlConstantOffsetBackingStore.ROW, ""))
-      .with("event", state.getOrDefault(MySqlConstantOffsetBackingStore.EVENT, ""))
-      .with("gtids", state.getOrDefault(MySqlConstantOffsetBackingStore.GTID_SET, ""))
-      /* begin connector properties */
-      .with("name", replicationConnectorName)
-      .with("database.hostname", config.getHost())
-      .with("database.port", config.getPort())
-      .with("database.user", config.getUser())
-      .with("database.password", config.getPassword())
-      .with("schema.history.internal", DBSchemaHistory.class.getName())
-      .with("database.include.list", config.getDatabase())
-      .with("topic.prefix", "dummy") // this is the kafka topic prefix for hosted debezium - it doesn't matter
-      .with("database.serverTimezone", config.getServerTimezone())
-      .with("schema.history.internal.store.only.captured.tables.ddl", true)
-      .with("table.include.list", String.join(",", sourceTableMap.keySet()))
-      .with("snapshot.mode", config.getReplicateExistingData() ? "initial" : "schema_only")
-      .with(MySqlConstantOffsetBackingStore.REPLICATION_CONNECTOR_NAME, replicationConnectorName);
-
-    if (config.getConsumerID() != null) {
-      configBuilder = configBuilder.with("database.server.id", config.getConsumerID() + context.getInstanceId());
-    } else {
-      // Debezium 2.x no longer picks a default, so keep the Debezium 1.x behavior of a random id in [5400, 6400).
-      configBuilder = configBuilder.with("database.server.id", 5400 + new Random().nextInt(1000));
-    }
-
-    LOG.info("Overriding mysql connector configs with arguments {}", debeziumConnectorConfigs);
-    for (Map.Entry<String, String> entry: debeziumConnectorConfigs.entrySet()) {
-      configBuilder = configBuilder.with(entry.getKey(), entry.getValue());
-      // Debezium 2.x renamed 'database.history.*' to 'schema.history.internal.*'; keep honoring the old names.
-      if (entry.getKey().equals("database.history.store.only.monitored.tables.ddl")) {
-        configBuilder = configBuilder.with("schema.history.internal.store.only.captured.tables.ddl", entry.getValue());
-      } else if (entry.getKey().startsWith("database.history.")) {
-        configBuilder = configBuilder.with(
-          "schema.history.internal." + entry.getKey().substring("database.history.".length()), entry.getValue());
-      }
-    }
-
-    Configuration debeziumConf = configBuilder.build();
+    Configuration debeziumConf = createDebeziumConfig(state, sourceTableMap.keySet());
     LOG.info("Debezium configuration : {}", debeziumConf);
 
     ClassLoader oldCL = Thread.currentThread().getContextClassLoader();
@@ -184,6 +139,57 @@ public class MySqlEventReader implements EventReader {
     } finally {
       Thread.currentThread().setContextClassLoader(oldCL);
     }
+  }
+
+  /**
+   * Creates the Debezium connector configuration. Connector configs supplied through runtime arguments override the
+   * defaults, and Debezium 1.x config keys in them are translated to their Debezium 2.x names.
+   */
+  @VisibleForTesting
+  Configuration createDebeziumConfig(Map<String, String> state, Set<String> tableIds) {
+    String replicationConnectorName = "delta" + context.getInstanceId();
+    Configuration.Builder configBuilder = Configuration.create()
+      .with("connector.class", MySqlConnector.class.getName())
+      .with("offset.storage", MySqlConstantOffsetBackingStore.class.getName())
+      .with("offset.flush.interval.ms", 1000)
+      /* bind offset configs with debeizumConf */
+      .with("file", state.getOrDefault(MySqlConstantOffsetBackingStore.FILE, ""))
+      .with("pos", state.getOrDefault(MySqlConstantOffsetBackingStore.POS, ""))
+      .with("snapshot", state.getOrDefault(MySqlConstantOffsetBackingStore.SNAPSHOT, ""))
+      .with("row", state.getOrDefault(MySqlConstantOffsetBackingStore.ROW, ""))
+      .with("event", state.getOrDefault(MySqlConstantOffsetBackingStore.EVENT, ""))
+      .with("gtids", state.getOrDefault(MySqlConstantOffsetBackingStore.GTID_SET, ""))
+      /* begin connector properties */
+      .with("name", replicationConnectorName)
+      .with("database.hostname", config.getHost())
+      .with("database.port", config.getPort())
+      .with("database.user", config.getUser())
+      .with("database.password", config.getPassword())
+      .with("schema.history.internal", DBSchemaHistory.class.getName())
+      .with("database.include.list", config.getDatabase())
+      .with("topic.prefix", "dummy") // this is the kafka topic prefix for hosted debezium - it doesn't matter
+      .with("database.serverTimezone", config.getServerTimezone())
+      // Debezium 2.x changed the default to 'preferred'. Keep the Debezium 1.x default in this patch release. Users
+      // can still enable SSL with the source.connector.database.ssl.mode runtime argument.
+      .with("database.ssl.mode", MySqlConnectorConfig.SecureConnectionMode.DISABLED.getValue())
+      .with("schema.history.internal.store.only.captured.tables.ddl", true)
+      .with("table.include.list", String.join(",", tableIds))
+      .with("snapshot.mode", config.getReplicateExistingData() ? "initial" : "schema_only")
+      .with(MySqlConstantOffsetBackingStore.REPLICATION_CONNECTOR_NAME, replicationConnectorName);
+
+    if (config.getConsumerID() != null) {
+      configBuilder = configBuilder.with("database.server.id", config.getConsumerID() + context.getInstanceId());
+    } else {
+      // Debezium 2.x no longer picks a default, so keep the Debezium 1.x behavior of a random id in [5400, 6400).
+      configBuilder = configBuilder.with("database.server.id", 5400 + new Random().nextInt(1000));
+    }
+
+    LOG.info("Overriding mysql connector configs with arguments {}", debeziumConnectorConfigs);
+    for (Map.Entry<String, String> entry: DebeziumLegacyConfigs.translate(debeziumConnectorConfigs).entrySet()) {
+      configBuilder = configBuilder.with(entry.getKey(), entry.getValue());
+    }
+
+    return configBuilder.build();
   }
 
   public void stop(StopContext stopContext) throws InterruptedException {
