@@ -45,14 +45,13 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 @RunWith(MockitoJUnitRunner.class)
 public class SqlServerRecordConsumerTest {
   private static final String DATABASE = "AdventureWorks2014";
-  // Debezium 2.x multi-partition topic name: [topic.prefix].[database].[schema].[table]
-  private static final String TOPICNAME = "dummy.AdventureWorks2014.dbo.npe";
 
   private static final Schema KEY_SCHEMA = SchemaBuilder.struct()
     .field("id", Schema.INT32_SCHEMA)
@@ -117,22 +116,56 @@ public class SqlServerRecordConsumerTest {
     SqlServerRecordConsumer consumer = createConsumer(emitter, "sales", "dbo", "Order Details");
 
     // Debezium replaces characters such as ' ' with '_' in topic names, but the source struct has the raw name.
+    // The raw name finds the table; events keep the name from the topic.
     consumer.accept(createInsert("dummy.sales.dbo.Order_Details", "sales", "dbo", "Order Details"));
 
-    assertTableReplicated(emitter, "sales", "dbo", "Order Details");
+    assertTableReplicated(emitter, "sales", "dbo", "Order_Details");
   }
 
   @Test
-  public void testFallBackToTopicWithoutSourceInfo() {
+  public void testTableCreatedBeforeUpgradeKeepsItsName() {
+    // A pipeline that replicated all tables before the upgrade created the table as 'Order_Details'.
+    MockEventEmitter emitter = new MockEventEmitter(1);
+    Set<String> ddlEventSent = new HashSet<>(Collections.singleton("dbo.Order_Details"));
+    SqlServerRecordConsumer consumer = new SqlServerRecordConsumer(new MockContext(SQLServerDriver.class), emitter,
+                                                                   "sales", ddlEventSent, new HashMap<>(),
+                                                                   new Offset(), true);
+
+    consumer.accept(createInsert("dummy.sales.dbo.Order_Details", "sales", "dbo", "Order Details"));
+
+    Assert.assertEquals(Collections.emptyList(), emitter.getDdlEvents());
+    Assert.assertEquals(1, emitter.getDmlEvents().size());
+    Assert.assertEquals("Order_Details", emitter.getDmlEvents().get(0).getOperation().getTableName());
+  }
+
+  @Test
+  public void testTableNameWithDelimiterIsNotPersisted() {
+    // ddl_event_sent is persisted as a ',' separated list, so the table id must not contain ','.
     MockEventEmitter emitter = new MockEventEmitter(3);
-    SqlServerRecordConsumer consumer = createConsumer(emitter, "sales.prod", "dbo", "orders");
+    SqlServerRecordConsumer consumer = new SqlServerRecordConsumer(new MockContext(SQLServerDriver.class), emitter,
+                                                                   "sales", new HashSet<>(), new HashMap<>(),
+                                                                   new Offset(), false);
+
+    consumer.accept(createInsert("dummy.sales.dbo.a_b", "sales", "dbo", "a,b"));
+
+    Assert.assertEquals(1, emitter.getDmlEvents().size());
+    DMLEvent insert = emitter.getDmlEvents().get(0);
+    Assert.assertEquals("a_b", insert.getOperation().getTableName());
+    Assert.assertEquals("dbo.a_b", insert.getOffset().get().get(SqlServerOffset.DDL_EVENT_SENT));
+  }
+
+  @Test
+  public void testRecordWithoutSourceInfoIsSkipped() {
+    MockEventEmitter emitter = new MockEventEmitter(0);
+    SqlServerRecordConsumer consumer = createConsumer(emitter, "sales", "dbo", "orders");
 
     Struct value = new Struct(VALUE_SCHEMA_WITHOUT_SOURCE)
       .put("after", createRow(1, "alice"))
       .put("op", "c");
-    consumer.accept(createRecord("dummy.sales.prod.dbo.orders", value));
+    consumer.accept(createRecord("dummy.sales.dbo.orders", value));
 
-    assertTableReplicated(emitter, "sales.prod", "dbo", "orders");
+    Assert.assertTrue(emitter.getDdlEvents().isEmpty());
+    Assert.assertTrue(emitter.getDmlEvents().isEmpty());
   }
 
   @Test
@@ -146,16 +179,6 @@ public class SqlServerRecordConsumerTest {
     Assert.assertTrue(emitter.getDmlEvents().isEmpty());
   }
 
-  @Test
-  public void testGetSchemaAndTableFromTopic() {
-    Assert.assertArrayEquals(new String[] {"dbo", "orders"},
-                             SqlServerRecordConsumer.getSchemaAndTableFromTopic("dummy.sales.dbo.orders"));
-    Assert.assertArrayEquals(new String[] {"dbo", "orders"},
-                             SqlServerRecordConsumer.getSchemaAndTableFromTopic("dummy.sales.prod.dbo.orders"));
-    Assert.assertNull(SqlServerRecordConsumer.getSchemaAndTableFromTopic("dummy.orders"));
-    Assert.assertNull(SqlServerRecordConsumer.getSchemaAndTableFromTopic(null));
-  }
-
   @Test(expected = DeltaFailureRuntimeException.class)
   public void testTableWithoutPrimaryKey() {
     DeltaSourceContext context = new MockContext(SQLServerDriver.class);
@@ -163,12 +186,12 @@ public class SqlServerRecordConsumerTest {
     SqlServerRecordConsumer sqlServerRecordConsumer = new SqlServerRecordConsumer
       (context, eventEmitter, DATABASE, new HashSet<>(), new HashMap<>(), new Offset(), true);
     SourceRecord sourceRecordMock = Mockito.mock(SourceRecord.class);
-    // the topic name should be in this form: [db.server.name].[schema].[table]
-    Mockito.when(sourceRecordMock.topic()).thenReturn(TOPICNAME);
-    List<Field> fields = Arrays.asList(new Field("op", 0, new ConnectSchema(Schema.Type.STRING)));
+    List<Field> fields = Arrays.asList(new Field("op", 0, new ConnectSchema(Schema.Type.STRING)),
+                                       new Field("source", 1, SOURCE_SCHEMA));
     Struct valueStruct = new Struct(new ConnectSchema(Schema.Type.STRUCT, false, null,
                                                       null, null, null, null, fields, null, null));
     valueStruct.put("op", "c");
+    valueStruct.put("source", new Struct(SOURCE_SCHEMA).put("db", DATABASE).put("schema", "dbo").put("table", "npe"));
     Mockito.when(sourceRecordMock.value()).thenReturn(valueStruct);
     Mockito.when(sourceRecordMock.sourceOffset()).thenReturn(new HashMap() {{
       put("snapshot", true);
