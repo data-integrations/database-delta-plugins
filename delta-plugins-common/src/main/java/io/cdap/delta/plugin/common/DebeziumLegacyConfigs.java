@@ -33,10 +33,13 @@ public final class DebeziumLegacyConfigs {
   private static final Logger LOG = LoggerFactory.getLogger(DebeziumLegacyConfigs.class);
   private static final String DATABASE_HISTORY_PREFIX = "database.history.";
   private static final String SCHEMA_HISTORY_PREFIX = "schema.history.internal.";
+  private static final String DATABASE_HISTORY_MONITORED_DDL = "database.history.store.only.monitored.tables.ddl";
+  private static final String DATABASE_HISTORY_CAPTURED_DDL = "database.history.store.only.captured.tables.ddl";
 
   /**
-   * Debezium 1.x keys that have no alias in Debezium 2.x, mapped to the 2.x keys. Keys starting with
-   * 'database.history.' that are not in this map are renamed to start with 'schema.history.internal.'.
+   * Debezium 1.x keys that have no alias in Debezium 2.x, mapped to the 2.x keys. 'database.history' and keys
+   * starting with 'database.history.' that are not in this map are renamed to 'schema.history.internal' /
+   * 'schema.history.internal.*'.
    * 'table.whitelist' is not mapped here because it behaved differently per connector in Debezium 1.x: the MySQL
    * reader set 'table.include.list', which took precedence, so a user 'table.whitelist' was ignored; the SQL Server
    * reader set 'table.whitelist' itself, so a user value replaced it. Readers pass connector specific keys to
@@ -47,8 +50,8 @@ public final class DebeziumLegacyConfigs {
   private static final Map<String, String> LEGACY_KEYS = ImmutableMap.<String, String>builder()
     .put("column.whitelist", "column.include.list")
     .put("column.blacklist", "column.exclude.list")
-    .put("database.history.store.only.monitored.tables.ddl",
-         "schema.history.internal.store.only.captured.tables.ddl")
+    .put("database.history", "schema.history.internal")
+    .put(DATABASE_HISTORY_MONITORED_DDL, "schema.history.internal.store.only.captured.tables.ddl")
     .build();
 
   private DebeziumLegacyConfigs() {
@@ -78,6 +81,12 @@ public final class DebeziumLegacyConfigs {
       String newKey = connectorLegacyKeys.containsKey(entry.getKey())
         ? connectorLegacyKeys.get(entry.getKey()) : getNewKey(entry.getKey());
       if (newKey == null) {
+        continue;
+      }
+      if (DATABASE_HISTORY_MONITORED_DDL.equals(entry.getKey())
+        && configs.containsKey(DATABASE_HISTORY_CAPTURED_DDL)) {
+        LOG.warn("Ignoring connector config '{}' because '{}' is also set",
+                 entry.getKey(), DATABASE_HISTORY_CAPTURED_DDL);
         continue;
       }
       if (configs.containsKey(newKey)) {

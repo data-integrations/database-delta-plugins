@@ -61,6 +61,16 @@ public class SqlServerEventReaderTest {
     Configuration conf = createConfig(Collections.singletonMap("column.whitelist", TABLE_ID + ".id"));
 
     Assert.assertEquals(TABLE_ID + ".id", conf.getString("column.include.list"));
+    Tables.ColumnNameFilter columnFilter = new SqlServerConnectorConfig(conf).getColumnFilter();
+    Assert.assertTrue(columnFilter.matches(DATABASE, "dbo", "orders", "id"));
+    Assert.assertFalse(columnFilter.matches(DATABASE, "dbo", "orders", "secret_col"));
+  }
+
+  @Test
+  public void testDatabaseDbnameOverridesDatabaseNames() {
+    Configuration conf = createConfig(Collections.singletonMap("database.dbname", "otherdb"));
+
+    Assert.assertEquals("otherdb", conf.getString("database.names"));
   }
 
   @Test
