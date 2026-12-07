@@ -17,6 +17,7 @@
 package io.cdap.delta.sqlserver;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
 import io.cdap.delta.api.DeltaSourceContext;
 import io.cdap.delta.api.EventEmitter;
 import io.cdap.delta.api.EventReader;
@@ -54,10 +55,11 @@ import java.util.stream.Collectors;
 public class SqlServerEventReader implements EventReader {
   private static final Logger LOG = LoggerFactory.getLogger(SqlServerEventReader.class);
   private static final String SOURCE_CONNECTOR_PREFIX = "source.connector.";
-  // With Debezium 1.x this reader set 'table.whitelist', so a user supplied 'table.whitelist' replaced the
-  // replicated table list. Keep that behavior with the Debezium 2.x key.
-  private static final Map<String, String> LEGACY_KEYS = Collections.singletonMap("table.whitelist",
-                                                                                   "table.include.list");
+  // With Debezium 1.x this reader set 'table.whitelist' and 'database.dbname', so user supplied values replaced
+  // the replicated table list and database name. Keep that behavior with the Debezium 2.x keys.
+  private static final Map<String, String> LEGACY_KEYS = ImmutableMap.of(
+    "table.whitelist", "table.include.list",
+    "database.dbname", "database.names");
   private final SqlServerConfig config;
   private final EventEmitter emitter;
   private final DeltaSourceContext context;

@@ -45,12 +45,27 @@ public class DebeziumLegacyConfigsTest {
 
   @Test
   public void testDatabaseHistoryPrefixIsRenamed() {
-    Map<String, String> configs = ImmutableMap.of("database.history.skip.unparseable.ddl", "true");
+    Map<String, String> configs = ImmutableMap.of(
+      "database.history", "io.debezium.relational.history.FileDatabaseHistory",
+      "database.history.skip.unparseable.ddl", "true");
 
     Map<String, String> result = DebeziumLegacyConfigs.translate(configs);
 
+    Assert.assertEquals("io.debezium.relational.history.FileDatabaseHistory",
+                        result.get("schema.history.internal"));
     Assert.assertEquals("true", result.get("schema.history.internal.skip.unparseable.ddl"));
     Assert.assertNull(result.get("schema.history.internal.store.only.monitored.tables.ddl"));
+  }
+
+  @Test
+  public void testCapturedTablesDdlWinsOverMonitoredTablesDdl() {
+    Map<String, String> configs = new java.util.LinkedHashMap<>();
+    configs.put("database.history.store.only.captured.tables.ddl", "false");
+    configs.put("database.history.store.only.monitored.tables.ddl", "true");
+
+    Map<String, String> result = DebeziumLegacyConfigs.translate(configs);
+
+    Assert.assertEquals("false", result.get("schema.history.internal.store.only.captured.tables.ddl"));
   }
 
   @Test
