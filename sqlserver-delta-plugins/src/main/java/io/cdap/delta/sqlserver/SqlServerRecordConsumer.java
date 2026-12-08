@@ -16,6 +16,7 @@
 
 package io.cdap.delta.sqlserver;
 
+import com.google.common.base.Strings;
 import io.cdap.cdap.api.data.format.StructuredRecord;
 import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.delta.api.DDLEvent;
@@ -29,7 +30,9 @@ import io.cdap.delta.api.Offset;
 import io.cdap.delta.api.SourceTable;
 import io.cdap.delta.plugin.common.Records;
 import io.cdap.delta.plugin.common.SchemaMappingCache;
+import io.debezium.connector.sqlserver.SourceInfo;
 import io.debezium.embedded.StopConnectorException;
+import io.debezium.schema.SchemaTopicNamingStrategy;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
@@ -37,8 +40,11 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -48,6 +54,7 @@ import java.util.stream.Collectors;
  */
 public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
   private static final Logger LOG = LoggerFactory.getLogger(SqlServerRecordConsumer.class);
+  private static final SchemaTopicNamingStrategy TOPIC_NAMING = createTopicNaming();
 
   private final DeltaSourceContext context;
   private final EventEmitter emitter;
@@ -59,7 +66,10 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
   private final boolean replicateExistingData;
   private final Offset latestOffset;
   private final SchemaMappingCache schemaMappingCache;
-
+  // tables that are not replicated and were already logged, to log only once per table
+  private final Set<String> unknownTables;
+  // schema and table names as Debezium writes them in topic names, by raw name
+  private final Map<String, String> topicNames;
 
   SqlServerRecordConsumer(DeltaSourceContext context, EventEmitter emitter, String databaseName,
                           Set<String> ddlEventSent, Map<String, SourceTable> sourceTableMap,
@@ -72,6 +82,8 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
     this.latestOffset = latestOffset;
     this.replicateExistingData = replicateExistingData;
     this.schemaMappingCache = new SchemaMappingCache();
+    this.unknownTables = new HashSet<>();
+    this.topicNames = new HashMap<>();
   }
 
   @Override
@@ -110,20 +122,24 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
       return;
     }
 
-    String topicName = sourceRecord.topic();
-    // the topic name will always be like this: [topic.prefix].[database].[schema].[table]
-    if (topicName == null) {
-      return; // safety check to avoid NPE
+    // Read the raw schema and table names from the Debezium source struct. The topic name cannot be split
+    // reliably because the database name may contain '.' and the names in the topic are sanitized.
+    StructuredRecord source = val.get("source");
+    String schemaName = source == null ? null : source.get(SourceInfo.SCHEMA_NAME_KEY);
+    String tableName = source == null ? null : source.get(SourceInfo.TABLE_NAME_KEY);
+    if (Strings.isNullOrEmpty(schemaName) || Strings.isNullOrEmpty(tableName)) {
+      LOG.warn("Skipping record without schema and table information on topic '{}'", sourceRecord.topic());
+      return;
     }
-    String[] splits = topicName.split("\\.");
-    String schemaName = splits[2];
-    String tableName = splits[3];
     String sourceTableId = schemaName + "." + tableName;
     // If the map is empty, we should read all DDL/DML events and columns of all tables
     boolean readAllTables = sourceTableMap.isEmpty();
     SourceTable sourceTable = sourceTableMap.get(sourceTableId);
     if (!readAllTables && sourceTable == null) {
-      // shouldn't happen
+      if (unknownTables.add(sourceTableId)) {
+        LOG.warn("Skipping events for table '{}' in database '{}' because it is not in the replicated tables {}",
+                 sourceTableId, databaseName, sourceTableMap.keySet());
+      }
       return;
     }
     if (sourceRecord.key() == null) {
@@ -131,6 +147,12 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
                                                              "Tables without a primary key are" +
                                                              " not supported.", tableName, databaseName));
     }
+
+    // Events and the persisted ddl_event_sent state keep using the names as Debezium writes them in the topic, as
+    // before the source struct was used, so that restarts and upgrades of existing pipelines see the same tables.
+    schemaName = topicNames.computeIfAbsent(schemaName, TOPIC_NAMING::sanitizedTopicName);
+    tableName = topicNames.computeIfAbsent(tableName, TOPIC_NAMING::sanitizedTopicName);
+    sourceTableId = schemaName + "." + tableName;
 
     StructuredRecord before = val.get("before");
     StructuredRecord after = val.get("after");
@@ -224,5 +246,11 @@ public class SqlServerRecordConsumer implements Consumer<SourceRecord> {
       // happens when the event reader is stopped. throwing this exception tells Debezium to stop right away
       throw new StopConnectorException("Interrupted while emitting an event.");
     }
+  }
+
+  private static SchemaTopicNamingStrategy createTopicNaming() {
+    Properties properties = new Properties();
+    properties.setProperty("topic.prefix", "dummy");
+    return new SchemaTopicNamingStrategy(properties, true);
   }
 }
