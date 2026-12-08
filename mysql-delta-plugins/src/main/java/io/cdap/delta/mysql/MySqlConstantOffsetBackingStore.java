@@ -17,6 +17,8 @@
 package io.cdap.delta.mysql;
 
 import com.google.gson.Gson;
+import io.cdap.delta.plugin.common.DebeziumOffsetKeys;
+import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.util.Strings;
 import org.apache.kafka.connect.runtime.WorkerConfig;
 import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
@@ -64,15 +66,8 @@ public class MySqlConstantOffsetBackingStore extends MemoryOffsetBackingStore {
     String eventStr = originalConfig.get(EVENT);
     String gtidSetStr = originalConfig.get(GTID_SET);
     String replicationConnectorName = originalConfig.get(REPLICATION_CONNECTOR_NAME);
+    String serverName = DebeziumOffsetKeys.resolveTopicPrefix(originalConfig);
 
-    ByteBuffer key =
-      StandardCharsets.UTF_8.encode("{\"schema\":null,\"payload\":[\""
-                                      + replicationConnectorName
-                                      + "\",{\"server\":\"dummy\"}]}");
-    ByteBuffer schemalessKey =
-      StandardCharsets.UTF_8.encode("[\""
-                                      + replicationConnectorName
-                                      + "\",{\"server\":\"dummy\"}]");
     Map<String, Object> offset = new HashMap<>();
     if (!Strings.isNullOrEmpty(fileStr)) {
       offset.put(FILE, fileStr);
@@ -97,8 +92,10 @@ public class MySqlConstantOffsetBackingStore extends MemoryOffsetBackingStore {
       return;
     }
 
-    data.put(key, StandardCharsets.UTF_8.encode(GSON.toJson(offset)));
+    byte[] offsetBytes = GSON.toJson(offset).getBytes(StandardCharsets.UTF_8);
+    Map<String, String> partition = new MySqlPartition(serverName, null).getSourcePartition();
+    data.put(DebeziumOffsetKeys.serialize(replicationConnectorName, partition, true), ByteBuffer.wrap(offsetBytes));
     // Debezium 2.x serializes offset keys without the schema envelope.
-    data.put(schemalessKey, StandardCharsets.UTF_8.encode(GSON.toJson(offset)));
+    data.put(DebeziumOffsetKeys.serialize(replicationConnectorName, partition, false), ByteBuffer.wrap(offsetBytes));
   }
 }
