@@ -47,6 +47,20 @@ public class MySqlEventReaderTest {
   }
 
   @Test
+  public void testSslIsDisabledByDefault() {
+    Configuration conf = createConfig(Collections.emptyMap());
+
+    Assert.assertEquals(MySqlConnectorConfig.SecureConnectionMode.DISABLED, new MySqlConnectorConfig(conf).sslMode());
+  }
+
+  @Test
+  public void testSslModeCanBeOverridden() {
+    Configuration conf = createConfig(Collections.singletonMap("database.ssl.mode", "preferred"));
+
+    Assert.assertEquals(MySqlConnectorConfig.SecureConnectionMode.PREFERRED, new MySqlConnectorConfig(conf).sslMode());
+  }
+
+  @Test
   public void testColumnBlacklistExcludesColumn() {
     Configuration conf = createConfig(Collections.singletonMap("column.blacklist", TABLE_ID + ".secret_col"));
 
