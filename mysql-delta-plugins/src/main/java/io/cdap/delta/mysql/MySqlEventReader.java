@@ -169,6 +169,9 @@ public class MySqlEventReader implements EventReader {
       .with("database.include.list", config.getDatabase())
       .with("topic.prefix", "dummy") // this is the kafka topic prefix for hosted debezium - it doesn't matter
       .with("database.serverTimezone", config.getServerTimezone())
+      // Debezium 2.x changed the default to 'preferred'. Keep the Debezium 1.x default for backward compatibility.
+      // Users can still enable SSL with the source.connector.database.ssl.mode runtime argument.
+      .with("database.ssl.mode", MySqlConnectorConfig.SecureConnectionMode.DISABLED.getValue())
       .with("schema.history.internal.store.only.captured.tables.ddl", true)
       .with("table.include.list", String.join(",", tableIds))
       .with("snapshot.mode", config.getReplicateExistingData() ? "initial" : "schema_only")
