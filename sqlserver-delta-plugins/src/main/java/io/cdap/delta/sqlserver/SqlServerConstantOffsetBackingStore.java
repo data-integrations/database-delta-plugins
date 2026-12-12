@@ -18,7 +18,12 @@ package io.cdap.delta.sqlserver;
 
 import com.google.gson.Gson;
 import io.cdap.cdap.api.common.Bytes;
+import io.cdap.delta.plugin.common.DebeziumOffsetKeys;
 import io.debezium.connector.sqlserver.SourceInfo;
+import io.debezium.connector.sqlserver.SqlServerConnectorConfig;
+import io.debezium.connector.sqlserver.SqlServerPartition;
+import io.debezium.util.Collect;
+import io.debezium.util.Strings;
 import org.apache.kafka.connect.runtime.WorkerConfig;
 import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
 
@@ -55,18 +60,18 @@ public class SqlServerConstantOffsetBackingStore extends MemoryOffsetBackingStor
     String snapshot = originalConfig.get(SourceInfo.SNAPSHOT_KEY);
     String snapshotCompleted = originalConfig.get(SNAPSHOT_COMPLETED);
     String replicationConnectorName = originalConfig.get(REPLICATION_CONNECTOR_NAME);
-    String key = "{\"schema\":null,\"payload\":[\"" + replicationConnectorName + "\",{\"server\":\"dummy\"}]}";
+    String serverName = DebeziumOffsetKeys.resolveTopicPrefix(originalConfig);
     Map<String, Object> offset = new HashMap<>();
-    if (!changeStr.isEmpty()) {
+    if (!Strings.isNullOrEmpty(changeStr)) {
       offset.put(SourceInfo.CHANGE_LSN_KEY, changeStr);
     }
-    if (!commitStr.isEmpty()) {
+    if (!Strings.isNullOrEmpty(commitStr)) {
       offset.put(SourceInfo.COMMIT_LSN_KEY, commitStr);
     }
-    if (!snapshot.isEmpty()) {
+    if (!Strings.isNullOrEmpty(snapshot)) {
       offset.put(SourceInfo.SNAPSHOT_KEY, Boolean.valueOf(snapshot));
     }
-    if (!snapshotCompleted.isEmpty()) {
+    if (!Strings.isNullOrEmpty(snapshotCompleted)) {
       offset.put(SNAPSHOT_COMPLETED, Boolean.valueOf(snapshotCompleted));
     }
 
@@ -77,11 +82,18 @@ public class SqlServerConstantOffsetBackingStore extends MemoryOffsetBackingStor
     }
     byte[] offsetBytes = Bytes.toBytes(GSON.toJson(offset));
 
-    data.put(ByteBuffer.wrap(Bytes.toBytes(key)), ByteBuffer.wrap(offsetBytes));
-    // Debezium 2.x serializes offset keys without the schema envelope, and the SQL Server partition includes the
-    // database name.
-    String v2Key = "[\"" + replicationConnectorName + "\",{\"server\":\"dummy\",\"database\":\""
-      + originalConfig.get("database.names") + "\"}]";
-    data.put(ByteBuffer.wrap(Bytes.toBytes(v2Key)), ByteBuffer.wrap(offsetBytes));
+    Map<String, String> legacyPartition = Collect.hashMapOf("server", serverName);
+    data.put(DebeziumOffsetKeys.serialize(replicationConnectorName, legacyPartition, true),
+             ByteBuffer.wrap(offsetBytes));
+    // Debezium 2.x serializes offset keys without the schema envelope, and each SQL Server partition includes the
+    // database name from database.names (comma-separated, matching SqlServerConnectorConfig).
+    String databaseNames = originalConfig.get(SqlServerConnectorConfig.DATABASE_NAMES.name());
+    if (databaseNames != null) {
+      for (String databaseName : databaseNames.split(",")) {
+        Map<String, String> v2Partition = new SqlServerPartition(serverName, databaseName).getSourcePartition();
+        data.put(DebeziumOffsetKeys.serialize(replicationConnectorName, v2Partition, false),
+                 ByteBuffer.wrap(offsetBytes));
+      }
+    }
   }
 }
