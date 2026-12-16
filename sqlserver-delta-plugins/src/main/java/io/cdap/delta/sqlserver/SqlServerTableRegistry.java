@@ -58,9 +58,8 @@ public class SqlServerTableRegistry implements TableRegistry {
   private final DriverCleanup driverCleanup;
 
   public SqlServerTableRegistry(SqlServerConfig config, DriverCleanup driverCleanup) {
-    this.jdbcUrl = String.format("jdbc:sqlserver://%s:%d;databaseName=%s;user=%s;password=%s",
-                                 config.getHost(), config.getPort(), config.getDatabase(), config.getUser(),
-                                 config.getPassword());
+    this.jdbcUrl = String.format("jdbc:sqlserver://%s:%d;databaseName=%s",
+                                 config.getHost(), config.getPort(), config.getDatabase());
     this.config = config;
     this.driverCleanup = driverCleanup;
   }
@@ -68,7 +67,7 @@ public class SqlServerTableRegistry implements TableRegistry {
   @Override
   public TableList listTables() throws IOException {
     List<TableSummary> tables = new ArrayList<>();
-    try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
+    try (Connection connection = DriverManager.getConnection(jdbcUrl, config.getUser(), config.getPassword())) {
       try (Statement statement = connection.createStatement()) {
         // we have to execute query here since the metadata will return sys tables back, and we cannot filter
         // that, this query only works for SQL server 2005 or above
@@ -106,7 +105,7 @@ public class SqlServerTableRegistry implements TableRegistry {
   @Override
   public TableDetail describeTable(String db, @Nullable String schema, String table)
     throws TableNotFoundException, IOException {
-    try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
+    try (Connection connection = DriverManager.getConnection(jdbcUrl, config.getUser(), config.getPassword())) {
       List<Problem> missingFeatures = new ArrayList<>();
       DatabaseMetaData dbMeta = connection.getMetaData();
       TableDetail.Builder builder = getTableDetailBuilder(dbMeta, db, schema, table)
