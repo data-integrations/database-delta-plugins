@@ -17,16 +17,24 @@
 package io.cdap.delta.sqlserver;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
 import io.cdap.cdap.api.common.Bytes;
 import io.debezium.connector.sqlserver.SourceInfo;
 import org.apache.kafka.connect.runtime.WorkerConfig;
 import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Future;
 
 /**
  * The sql server constant offset store class is used by debezium only to retrieve the offset information.
@@ -35,9 +43,14 @@ import java.util.Set;
  */
 public class SqlServerConstantOffsetBackingStore extends MemoryOffsetBackingStore {
   private static final Gson GSON = new Gson();
+  private static final String SERVER_NAME = "dummy";
 
   static final String SNAPSHOT_COMPLETED = "snapshot_completed";
   static final String REPLICATION_CONNECTOR_NAME = "replication.connector.name";
+
+  private String connectorName;
+  private String configuredDatabase;
+  private ByteBuffer configuredV2Key;
 
   // Required by Kafka 3.x MemoryOffsetBackingStore. Partitions are not tracked since nothing is stored.
   @Override
@@ -70,6 +83,11 @@ public class SqlServerConstantOffsetBackingStore extends MemoryOffsetBackingStor
       offset.put(SNAPSHOT_COMPLETED, Boolean.valueOf(snapshotCompleted));
     }
 
+    data.clear();
+    connectorName = null;
+    configuredDatabase = null;
+    configuredV2Key = null;
+
     // if this is missing and we add an empty map, for some reason, the connector will still consider there is some
     // value about the offset, and thus skip reading some values
     if (offset.isEmpty()) {
@@ -80,8 +98,69 @@ public class SqlServerConstantOffsetBackingStore extends MemoryOffsetBackingStor
     data.put(ByteBuffer.wrap(Bytes.toBytes(key)), ByteBuffer.wrap(offsetBytes));
     // Debezium 2.x serializes offset keys without the schema envelope, and the SQL Server partition includes the
     // database name.
+    String databaseName = originalConfig.get("database.names");
     String v2Key = "[\"" + replicationConnectorName + "\",{\"server\":\"dummy\",\"database\":\""
-      + originalConfig.get("database.names") + "\"}]";
-    data.put(ByteBuffer.wrap(Bytes.toBytes(v2Key)), ByteBuffer.wrap(offsetBytes));
+      + databaseName + "\"}]";
+    ByteBuffer v2KeyBuffer = ByteBuffer.wrap(Bytes.toBytes(v2Key));
+    data.put(v2KeyBuffer, ByteBuffer.wrap(offsetBytes));
+    connectorName = replicationConnectorName;
+    configuredDatabase = databaseName;
+    configuredV2Key = v2KeyBuffer;
+  }
+
+  @Override
+  public Future<Map<ByteBuffer, ByteBuffer>> get(Collection<ByteBuffer> keys) {
+    // Debezium 2.x queries sys.databases for canonical casing after configure(), so fall back to a case-insensitive
+    // database name match only when the exact key is absent.
+    return executor.submit(() -> {
+      Map<ByteBuffer, ByteBuffer> result = new HashMap<>();
+      for (ByteBuffer key : keys) {
+        ByteBuffer value;
+        if (data.containsKey(key)) {
+          value = data.get(key);
+        } else if (configuredV2Key != null && key != null && matchesDatabaseCaseInsensitive(key)) {
+          value = data.get(configuredV2Key);
+        } else {
+          value = null;
+        }
+        result.put(key, value == null ? null : value.duplicate());
+      }
+      return result;
+    });
+  }
+
+  private boolean matchesDatabaseCaseInsensitive(ByteBuffer key) {
+    if (connectorName == null || configuredDatabase == null) {
+      return false;
+    }
+    ByteBuffer duplicate = key.duplicate();
+    byte[] bytes = new byte[duplicate.remaining()];
+    duplicate.get(bytes);
+    JsonElement parsed;
+    try {
+      parsed = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
+    } catch (JsonParseException e) {
+      return false;
+    }
+    if (!parsed.isJsonArray()) {
+      return false;
+    }
+    JsonArray array = parsed.getAsJsonArray();
+    if (array.size() != 2 || !isJsonString(array.get(0)) || !array.get(1).isJsonObject()) {
+      return false;
+    }
+    if (!connectorName.equals(array.get(0).getAsString())) {
+      return false;
+    }
+    JsonObject partition = array.get(1).getAsJsonObject();
+    if (partition.size() != 2 || !isJsonString(partition.get("server")) || !isJsonString(partition.get("database"))) {
+      return false;
+    }
+    return SERVER_NAME.equals(partition.get("server").getAsString())
+      && configuredDatabase.equalsIgnoreCase(partition.get("database").getAsString());
+  }
+
+  private static boolean isJsonString(JsonElement element) {
+    return element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isString();
   }
 }
