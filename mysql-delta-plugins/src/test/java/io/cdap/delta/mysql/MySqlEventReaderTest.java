@@ -20,6 +20,7 @@ import com.mysql.jdbc.Driver;
 import io.cdap.delta.plugin.mock.MockContext;
 import io.cdap.delta.plugin.mock.MockEventEmitter;
 import io.debezium.config.Configuration;
+import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.relational.Tables;
 import org.junit.Assert;
@@ -107,12 +108,57 @@ public class MySqlEventReaderTest {
     Assert.assertEquals(TABLE_ID + ".secret_col", conf.getString("column.exclude.list"));
   }
 
+  @Test
+  public void testConnectionTimeZoneDefaultsToUtc() {
+    Configuration conf = createConfig(Collections.emptyMap());
+
+    Assert.assertEquals("UTC", conf.getString("database.connectionTimeZone"));
+    Class<? extends java.sql.Driver> previousDriver = MySqlConnection.jdbcDriverClass;
+    MySqlConnection.jdbcDriverClass = Driver.class;
+    try {
+      MySqlConnection.MySqlConnectionConfiguration connConfig = new MySqlConnection.MySqlConnectionConfiguration(conf);
+      Assert.assertEquals("UTC", connConfig.config().getString("connectionTimeZone"));
+    } finally {
+      MySqlConnection.jdbcDriverClass = previousDriver;
+    }
+  }
+
+  @Test
+  public void testConnectionTimeZoneUsesConfiguredServerTimezone() {
+    Configuration conf = createConfig(Collections.emptyMap(), "America/New_York");
+
+    Assert.assertEquals("America/New_York", conf.getString("database.serverTimezone"));
+    Assert.assertEquals("America/New_York", conf.getString("database.connectionTimeZone"));
+  }
+
+  @Test
+  public void testLegacyServerTimezoneOverrideSetsConnectionTimeZone() {
+    Configuration conf = createConfig(Collections.singletonMap("database.serverTimezone", "Asia/Kolkata"));
+
+    Assert.assertEquals("Asia/Kolkata", conf.getString("database.connectionTimeZone"));
+  }
+
+  @Test
+  public void testConnectionTimeZoneOverrideWinsOverServerTimezone() {
+    Map<String, String> overrides = new HashMap<>();
+    overrides.put("database.serverTimezone", "Asia/Kolkata");
+    overrides.put("database.connectionTimeZone", "SERVER");
+
+    Configuration conf = createConfig(overrides, "America/New_York");
+
+    Assert.assertEquals("SERVER", conf.getString("database.connectionTimeZone"));
+  }
+
   private static Configuration createConfig(Map<String, String> connectorOverrides) {
+    return createConfig(connectorOverrides, null);
+  }
+
+  private static Configuration createConfig(Map<String, String> connectorOverrides, String serverTimezone) {
     MockContext context = new MockContext(Driver.class);
     for (Map.Entry<String, String> entry : connectorOverrides.entrySet()) {
       context.getRuntimeArguments().put("source.connector." + entry.getKey(), entry.getValue());
     }
-    MySqlConfig config = new MySqlConfig("localhost", 3306, "user", "password", 1, DATABASE, null);
+    MySqlConfig config = new MySqlConfig("localhost", 3306, "user", "password", 1, DATABASE, serverTimezone);
     MySqlEventReader reader = new MySqlEventReader(Collections.emptySet(), config, context, new MockEventEmitter(0));
     return reader.createDebeziumConfig(Collections.emptyMap(), Collections.singleton(TABLE_ID));
   }

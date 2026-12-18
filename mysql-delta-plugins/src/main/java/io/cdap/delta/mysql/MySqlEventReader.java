@@ -47,6 +47,7 @@ import java.sql.Driver;
 import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -61,6 +62,9 @@ import java.util.stream.Collectors;
 public class MySqlEventReader implements EventReader {
   public static final Logger LOG = LoggerFactory.getLogger(MySqlEventReader.class);
   protected static final String SOURCE_CONNECTOR_PREFIX = "source.connector.";
+  // Debezium 2.x removed the fallback from database.connectionTimeZone to database.serverTimezone.
+  private static final Map<String, String> LEGACY_KEYS =
+    Collections.singletonMap("database.serverTimezone", "database.connectionTimeZone");
   private final MySqlConfig config;
   private final EventEmitter emitter;
   private final ExecutorService executorService;
@@ -169,6 +173,7 @@ public class MySqlEventReader implements EventReader {
       .with("database.include.list", config.getDatabase())
       .with("topic.prefix", "dummy") // this is the kafka topic prefix for hosted debezium - it doesn't matter
       .with("database.serverTimezone", config.getServerTimezone())
+      .with("database.connectionTimeZone", config.getServerTimezone())
       // Debezium 2.x changed the default to 'preferred'. Keep the Debezium 1.x default for backward compatibility.
       // Users can still enable SSL with the source.connector.database.ssl.mode runtime argument.
       .with("database.ssl.mode", MySqlConnectorConfig.SecureConnectionMode.DISABLED.getValue())
@@ -185,7 +190,8 @@ public class MySqlEventReader implements EventReader {
     }
 
     LOG.info("Overriding mysql connector configs with arguments {}", debeziumConnectorConfigs);
-    for (Map.Entry<String, String> entry: DebeziumLegacyConfigs.translate(debeziumConnectorConfigs).entrySet()) {
+    for (Map.Entry<String, String> entry:
+      DebeziumLegacyConfigs.translate(debeziumConnectorConfigs, LEGACY_KEYS).entrySet()) {
       configBuilder = configBuilder.with(entry.getKey(), entry.getValue());
     }
 
