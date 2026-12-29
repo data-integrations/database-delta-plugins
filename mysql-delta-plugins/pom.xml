@@ -26,6 +26,7 @@
   <modelVersion>4.0.0</modelVersion>
 
   <artifactId>mysql-delta-plugins</artifactId>
+  <name>MySQL Delta Plugins</name>
 
   <properties>
     <port.file>${project.build.outputDirectory}/port.properties</port.file>
